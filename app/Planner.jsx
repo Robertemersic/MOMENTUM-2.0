@@ -1,6 +1,7 @@
 "use client";
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import { cloudStore } from "../lib/storage";
+import { parsePlan, planSummary, applyPlan } from "../lib/parsePlan";
 
 // ============================================================================
 //  MOMENTUM (hosted) — same planner, cloud-backed storage + auth
@@ -40,12 +41,39 @@ const money = (n) => "€" + Math.round(n).toLocaleString();
 const store = cloudStore;
 
 function usePersistentState(key, initial){
-  const [val,setVal]=useState(initial);
-  const [loaded,setLoaded]=useState(false);
-  const t=useRef(null);
-  useEffect(()=>{ let alive=true; (async()=>{ const v=await store.get(key); if(alive){ if(v!==null&&v!==undefined) setVal(v); else setVal(initial); setLoaded(true);} })(); return ()=>{alive=false;}; },[key]);
-  useEffect(()=>{ if(!loaded) return; if(t.current) clearTimeout(t.current); t.current=setTimeout(()=>store.set(key,val),350); return ()=>t.current&&clearTimeout(t.current); },[key,val,loaded]);
-  return [val,setVal,loaded];
+  // The value is stored together with the key it was loaded for, so a value
+  // that belongs to one day can never be saved under another day's key.
+  const [state,setState]=useState({key:null,val:initial});
+  const loadedVal=useRef(null);   // the value as it came from the cloud (no need to save it back)
+  const pending=useRef(null);     // {key,val,timer}: an edit waiting to be saved
+  const flush=()=>{ const p=pending.current; if(!p) return; clearTimeout(p.timer); pending.current=null; store.set(p.key,p.val); };
+  useEffect(()=>{
+    let alive=true;
+    flush(); // save any last edit to the page being left
+    (async()=>{
+      const v=await store.get(key);
+      if(!alive) return;
+      const val=(v!==null&&v!==undefined)?v:initial;
+      loadedVal.current=val;
+      setState({key,val});
+    })();
+    return ()=>{alive=false;};
+  },[key]);
+  useEffect(()=>()=>flush(),[]); // and on leaving the app screen
+  const loaded=state.key===key;
+  useEffect(()=>{
+    if(state.key!==key) return;
+    if(state.val===loadedVal.current) return;
+    if(pending.current) clearTimeout(pending.current.timer);
+    const p={key:state.key,val:state.val,timer:null};
+    p.timer=setTimeout(()=>{ if(pending.current===p){ pending.current=null; store.set(p.key,p.val); } },350);
+    pending.current=p;
+  },[key,state]);
+  const setVal=(next)=>setState((s)=>{
+    if(s.key!==key) return s; // still loading: ignore edits rather than write them to the wrong page
+    return {key:s.key,val:typeof next==="function"?next(s.val):next};
+  });
+  return [loaded?state.val:initial,setVal,loaded];
 }
 
 // Read-only peek at another scope's stored data (re-reads when deps change).
@@ -207,7 +235,7 @@ function BarChart({data,labels,height=160,color=C.accent,fmt=(v)=>v}){
 const MOODS=["😞","😕","😐","🙂","😄"];
 const emptyTask=()=>({text:"",done:false,sessions:{target:"",actual:"",filled:0}});
 
-function DailyView({date,data,update,ladder}){
+function DailyView({date,data,update,ladder,notify}){
   const d=data||{};
   const setK=(k,v)=>update({...d,[k]:v});
   const tasks=d.tasks||[emptyTask(),emptyTask(),emptyTask(),emptyTask(),emptyTask()];
@@ -215,14 +243,87 @@ function DailyView({date,data,update,ladder}){
   const hours=[];for(let h=6;h<=23;h++){hours.push(`${pad(h)}:00`);hours.push(`${pad(h)}:30`);}
   const earlyHours=["00:00","00:30","01:00","01:30","02:00","02:30","03:00","03:30","04:00","04:30","05:00","05:30"];
   const [showEarly,setShowEarly]=useState(false);
-  const allHours=showEarly?[...earlyHours,...hours]:hours;
   const schedule=d.schedule||{};
+  const earlyUsed=earlyHours.some((h)=>(schedule[h]||"").trim());
+  const allHours=(showEarly||earlyUsed)?[...earlyHours,...hours]:hours;
   const setHour=(h,v)=>setK("schedule",{...schedule,[h]:v});
   const taskLabel=(i)=>i===0?"Most important task":i<3?`Secondary task ${i}`:`Additional task ${i+1}`;
+
+  // ---- Paste a plan (e.g. from a Claude chat) straight into the page -------
+  const [pasteOpen,setPasteOpen]=useState(false);
+  const [pasteText,setPasteText]=useState("");
+  const parsed=useMemo(()=>parsePlan(pasteText),[pasteText]);
+  const summary=planSummary(parsed);
+  const readClipboard=async()=>{
+    try{ const t=await navigator.clipboard.readText(); if(t) setPasteText(t); }
+    catch{ notify&&notify("Couldn't read the clipboard. Paste into the box instead."); }
+  };
+  const applyPaste=()=>{
+    if(!summary) return;
+    update(applyPlan(d,parsed,emptyTask));
+    setPasteOpen(false); setPasteText("");
+    notify&&notify(`Filled in ${summary}.`);
+  };
+
+  // ---- Carry unfinished tasks over to tomorrow ------------------------------
+  const unfinished=tasks.filter((t)=>(t.text||"").trim()&&!t.done);
+  const [carrying,setCarrying]=useState(false);
+  const carryOver=async()=>{
+    if(carrying||unfinished.length===0) return;
+    setCarrying(true);
+    try{
+      const key=`day:${ymd(addDays(date,1))}`;
+      const next=(await store.get(key))||{};
+      const nt=(next.tasks||Array.from({length:5},emptyTask)).map((t)=>({...t}));
+      const have=new Set(nt.map((t)=>(t.text||"").trim()).filter(Boolean));
+      let moved=0, noRoom=0;
+      for(const t of unfinished){
+        const text=t.text.trim();
+        if(have.has(text)) continue;
+        const slot=nt.findIndex((x)=>!(x.text||"").trim());
+        if(slot<0){ noRoom++; continue; }
+        nt[slot]={...emptyTask(),text,sessions:{target:t.sessions?.target||"",actual:"",filled:0}};
+        have.add(text); moved++;
+      }
+      if(moved>0) await store.set(key,{...next,tasks:nt});
+      notify&&notify(moved===0&&noRoom===0?"Tomorrow already has these tasks.":`Carried ${moved} ${moved===1?"task":"tasks"} to tomorrow${noRoom?` (${noRoom} didn't fit: tomorrow is full)`:""}.`);
+    }catch{ notify&&notify("Couldn't carry the tasks over. Try again."); }
+    setCarrying(false);
+  };
+
   return (
     <div>
       <PageHead eyebrow={DOW[date.getDay()].toUpperCase()} title={prettyDate(date)}/>
       <LaddersUp items={ladder}/>
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",justifyContent:"center",margin:"-8px 0 22px"}}>
+        <button onClick={()=>setPasteOpen(true)} style={{...ghostBtn,color:C.accent,borderColor:C.accent}}>⚡ Paste plan</button>
+        <button onClick={carryOver} disabled={carrying||unfinished.length===0} style={{...ghostBtn,opacity:unfinished.length===0?0.45:1,cursor:unfinished.length===0?"default":"pointer"}}>
+          → Carry {unfinished.length||""} unfinished to tomorrow
+        </button>
+      </div>
+      {pasteOpen && (
+        <div onClick={()=>setPasteOpen(false)} style={{position:"fixed",inset:0,background:"rgba(28,26,23,0.45)",zIndex:40,display:"flex",alignItems:"center",justifyContent:"center",padding:16}}>
+          <div onClick={(e)=>e.stopPropagation()} role="dialog" aria-label="Paste plan" style={{background:C.card,borderRadius:16,padding:"22px 22px 18px",width:"100%",maxWidth:560,maxHeight:"90vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,0.25)"}}>
+            <div style={{fontFamily:SERIF,fontSize:24,fontWeight:600,color:C.ink,marginBottom:4}}>Paste plan</div>
+            <div style={{fontFamily:SANS,fontSize:12.5,color:C.inkSoft,lineHeight:1.6,marginBottom:12}}>
+              Copy a plan from your Claude chat and paste it here. It fills this day's intention, tasks with targets, and the hour-by-hour plan. Anything already on the page that the plan doesn't mention stays as it is.
+            </div>
+            <textarea value={pasteText} onChange={(e)=>setPasteText(e.target.value)} rows={10} autoFocus
+              placeholder={"Intention: Finish the list, no drift\n★ No-show recovery. Target 4\n2: Follow-up dials. Target 2\n19:00-20:30 Gym\n21:00 Calls"}
+              style={{width:"100%",border:`1px solid ${C.line}`,borderRadius:10,outline:"none",background:C.paper,fontFamily:SANS,fontSize:13,color:C.ink,padding:12,resize:"vertical",lineHeight:1.6}}/>
+            <div style={{fontFamily:SANS,fontSize:12,color:summary?C.good:C.faint,fontWeight:600,margin:"10px 0 14px",minHeight:18}}>
+              {pasteText.trim()?(summary?`Found ${summary}${parsed.skipped?` · ${parsed.skipped} ${parsed.skipped===1?"line":"lines"} skipped`:""}`:"Nothing recognised yet. Lines need a label (Intention:, ★, 2:) or a time (18:00)."):""}
+            </div>
+            <div style={{display:"flex",gap:8,flexWrap:"wrap",justifyContent:"space-between"}}>
+              <button onClick={readClipboard} style={ghostBtn}>Paste from clipboard</button>
+              <div style={{display:"flex",gap:8}}>
+                <button onClick={()=>setPasteOpen(false)} style={ghostBtn}>Cancel</button>
+                <button onClick={applyPaste} disabled={!summary} style={{fontFamily:SANS,fontSize:13,fontWeight:700,color:"#fff",background:C.accent,border:"none",borderRadius:8,padding:"8px 18px",cursor:summary?"pointer":"default",opacity:summary?1:0.45}}>Fill the day</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       <div style={{display:"grid",gridTemplateColumns:"minmax(0,1.15fr) minmax(0,1fr)",gap:36}} className="daily-grid">
         <div>
           <Field label="I'm grateful for" value={d.grateful} onChange={(v)=>setK("grateful",v)} placeholder="…" multiline rows={2}/>
@@ -266,7 +367,7 @@ function DailyView({date,data,update,ladder}){
         <div>
           <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",marginBottom:8}}>
             <SectionTitle>Daily planning</SectionTitle>
-            <button onClick={()=>setShowEarly((s)=>!s)} style={{fontFamily:SANS,fontSize:11,color:C.accent,background:"none",border:"none",cursor:"pointer",fontWeight:600}}>{showEarly?"− hide 0:00–5:30":"+ show 0:00–5:30"}</button>
+            {!earlyUsed && <button onClick={()=>setShowEarly((s)=>!s)} style={{fontFamily:SANS,fontSize:11,color:C.accent,background:"none",border:"none",cursor:"pointer",fontWeight:600}}>{showEarly?"− hide 0:00–5:30":"+ show 0:00–5:30"}</button>}
           </div>
           <div style={{border:`1px solid ${C.lineSoft}`,borderRadius:10,overflow:"hidden"}}>
             {allHours.map((h,i)=>(
@@ -1041,7 +1142,7 @@ export default function App({ onSignOut, userEmail }){
         <div style={{background:C.card,borderRadius:16,padding:"34px 34px 40px",boxShadow:"0 1px 3px rgba(28,26,23,0.05), 0 12px 40px rgba(28,26,23,0.04)",border:`1px solid ${C.lineSoft}`}}>
           {tab==="dashboard" && <DashboardView cursor={cursor} goals={goals} refreshKey={refreshKey}/>}
           {tab==="vision" && <VisionView data={visionData} update={setVisionData}/>}
-          {tab==="daily" && <DailyView date={cursor} data={dayData} update={setDayData} ladder={dailyLadder}/>}
+          {tab==="daily" && <DailyView date={cursor} data={dayData} update={setDayData} ladder={dailyLadder} notify={showToast}/>}
           {tab==="weekly" && <WeeklyView weekStart={startOfWeek(cursor)} data={weekData} update={setWeekData} ladder={weeklyLadder}/>}
           {tab==="review" && <ReviewView weekStart={startOfWeek(cursor)} data={reviewData} update={setReviewData} weeksRemaining={weeksRemainingInQuarter(cursor)}/>}
           {tab==="quarterly" && <QuarterlyView qKey={qKey} data={qData} update={setQData} ladder={quarterlyLadder}/>}
